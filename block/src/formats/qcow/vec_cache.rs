@@ -4,8 +4,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 
-use std::collections::HashMap;
-use std::collections::hash_map::IterMut;
+use std::collections::{HashMap, hash_map};
 use std::io;
 use std::ops::{Deref, Index, IndexMut};
 use std::slice::SliceIndex;
@@ -111,7 +110,10 @@ impl<T: 'static + Copy + Default> Deref for VecCache<T> {
 #[derive(Clone, Debug)]
 pub(super) struct CacheMap<T: Cacheable> {
     capacity: usize,
-    map: HashMap<usize, T>,
+    // Each entry is kept with the insert count at which it was added, so the oldest can be found
+    // without a separate list.
+    map: HashMap<usize, (u64, T)>,
+    inserts: u64,
 }
 
 impl<T: Cacheable> CacheMap<T> {
@@ -119,6 +121,7 @@ impl<T: Cacheable> CacheMap<T> {
         CacheMap {
             capacity,
             map: HashMap::with_capacity(capacity),
+            inserts: 0,
         }
     }
 
@@ -127,15 +130,15 @@ impl<T: Cacheable> CacheMap<T> {
     }
 
     pub(super) fn get(&self, index: usize) -> Option<&T> {
-        self.map.get(&index)
+        self.map.get(&index).map(|(_, block)| block)
     }
 
     pub(super) fn get_mut(&mut self, index: usize) -> Option<&mut T> {
-        self.map.get_mut(&index)
+        self.map.get_mut(&index).map(|(_, block)| block)
     }
 
-    pub(super) fn iter_mut(&mut self) -> IterMut<'_, usize, T> {
-        self.map.iter_mut()
+    pub(super) fn iter_mut(&mut self) -> IterMut<'_, T> {
+        IterMut(self.map.iter_mut())
     }
 
     // Check if the refblock cache is full and we need to evict.
@@ -144,17 +147,35 @@ impl<T: Cacheable> CacheMap<T> {
         F: FnOnce(usize, &T) -> io::Result<()>,
     {
         if self.map.len() == self.capacity {
-            // TODO(dgreid) - smarter eviction strategy.
-            let to_evict = *self.map.iter().next().unwrap().0;
-            if let Some(evicted) = self.map.get(&to_evict)
+            // Evict the oldest entry. Picking the first key in hash order can evict the entry
+            // inserted just before, so two tables in use keep evicting each other.
+            let to_evict = self
+                .map
+                .iter()
+                .min_by_key(|(_, (inserted, _))| *inserted)
+                .map(|(index, _)| *index)
+                .unwrap();
+            if let Some((_, evicted)) = self.map.get(&to_evict)
                 && evicted.dirty()
             {
                 write_callback(to_evict, evicted)?;
             }
             self.map.remove(&to_evict);
         }
-        self.map.insert(index, block);
+        self.map.insert(index, (self.inserts, block));
+        self.inserts += 1;
         Ok(())
+    }
+}
+
+/// Iterates over the entries of a `CacheMap`, without their insert counts.
+pub(super) struct IterMut<'a, T>(hash_map::IterMut<'a, usize, (u64, T)>);
+
+impl<'a, T> Iterator for IterMut<'a, T> {
+    type Item = (&'a usize, &'a mut T);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(|(index, (_, block))| (index, block))
     }
 }
 
@@ -238,5 +259,21 @@ mod tests {
         let num_items = (0..=3).filter(|k| cache.contains_key(*k)).count();
         assert_eq!(num_items, 3);
         assert!(cache.contains_key(3));
+    }
+
+    #[test]
+    fn evicts_oldest_first() {
+        let mut cache = CacheMap::<NumCache>::new(3);
+        let mut evicted = Vec::new();
+        for key in [10, 20, 30, 40, 10] {
+            cache
+                .insert(key, NumCache(()), |index, _| {
+                    evicted.push(index);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert_eq!(evicted, vec![10, 20]);
+        assert!(cache.contains_key(10) && cache.contains_key(30) && cache.contains_key(40));
     }
 }
