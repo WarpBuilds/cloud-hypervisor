@@ -14,8 +14,8 @@ use smallvec::SmallVec;
 use thiserror::Error;
 use virtio_bindings::virtio_net::{
     VIRTIO_NET_F_CSUM, VIRTIO_NET_F_HOST_ECN, VIRTIO_NET_F_HOST_TSO4, VIRTIO_NET_F_HOST_TSO6,
-    VIRTIO_NET_F_HOST_UFO, VIRTIO_NET_F_HOST_USO, VIRTIO_NET_HDR_F_NEEDS_CSUM,
-    VIRTIO_NET_HDR_GSO_ECN, VIRTIO_NET_HDR_GSO_NONE, VIRTIO_NET_HDR_GSO_TCPV4,
+    VIRTIO_NET_F_HOST_UFO, VIRTIO_NET_F_HOST_USO, VIRTIO_NET_HDR_F_DATA_VALID,
+    VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_ECN, VIRTIO_NET_HDR_GSO_NONE, VIRTIO_NET_HDR_GSO_TCPV4,
     VIRTIO_NET_HDR_GSO_TCPV6, VIRTIO_NET_HDR_GSO_UDP, VIRTIO_NET_HDR_GSO_UDP_L4, virtio_net_hdr_v1,
 };
 use virtio_queue::{Queue, QueueOwnedT, QueueT};
@@ -65,6 +65,7 @@ pub struct TxVirtio {
     pub counter_bytes: Wrapping<u64>,
     pub counter_frames: Wrapping<u64>,
     acked_features: u64,
+    frame: Vec<u8>,
 }
 
 impl TxVirtio {
@@ -74,6 +75,7 @@ impl TxVirtio {
             counter_bytes: Wrapping(0),
             counter_frames: Wrapping(0),
             acked_features,
+            frame: Vec::new(),
         }
     }
 
@@ -136,14 +138,13 @@ impl TxVirtio {
 
             let mut next_desc = desc_chain.next();
 
-            let mut header = [0u8; size_of::<virtio_net_hdr_v1>()];
-            let mut header_len = 0;
-            // Parse the descriptor chain into iovecs. On error, the offending
-            // head descriptor is still added to the used ring with len 0
-            // below, so the guest does not see a descriptor leak.
-            let parse_result: Result<Iovecs, NetQueuePairError> = (|| {
-                let mut guest_ranges: SmallVec<[(GuestAddress, usize); CHAIN_INLINE_DESCS]> =
-                    SmallVec::new();
+            self.frame.clear();
+            // Copy the frame into private memory before interpreting offload
+            // metadata, because the guest can modify its buffers at any time.
+            // On error, the offending head descriptor is still added to the
+            // used ring with len 0 below, so the guest does not see a
+            // descriptor leak.
+            let parse_result: Result<(), NetQueuePairError> = (|| {
                 while let Some(desc) = next_desc {
                     let desc_addr = desc
                         .addr()
@@ -152,7 +153,17 @@ impl TxVirtio {
                             NetQueuePairError::GuestMemory(vm_memory::GuestMemoryError::IOError(e))
                         })?;
                     if !desc.is_write_only() && desc.len() > 0 {
-                        guest_ranges.push((desc_addr, desc.len() as usize));
+                        let old_len = self.frame.len();
+                        let new_len = old_len
+                            .checked_add(desc.len() as usize)
+                            .filter(|len| *len <= MAX_TX_FRAME_LEN)
+                            .ok_or(NetQueuePairError::DescriptorChainInvalid)?;
+                        let buf = desc_chain
+                            .memory()
+                            .get_slice(desc_addr, desc.len() as usize)
+                            .map_err(NetQueuePairError::GuestMemory)?;
+                        self.frame.resize(new_len, 0);
+                        buf.copy_to(&mut self.frame[old_len..]);
                     } else {
                         error!(
                             "Invalid descriptor chain: address = 0x{:x} length = {} write_only = {}",
@@ -164,63 +175,42 @@ impl TxVirtio {
                     }
                     next_desc = desc_chain.next();
                 }
-                // Copy the header out of the guest ranges because the guest
-                // can modify its buffers between validation and the TAP write.
-                for (addr, len) in guest_ranges.iter_mut() {
-                    if header_len == header.len() {
-                        break;
-                    }
-                    let copied = desc_chain
-                        .memory()
-                        .get_slice(*addr, *len)
-                        .map_err(NetQueuePairError::GuestMemory)?
-                        .copy_to(&mut header[header_len..]);
-                    header_len += copied;
-                    addr.0 += copied as u64;
-                    *len -= copied;
-                }
-                guest_ranges.retain(|(_, len)| *len > 0);
-                guest_ranges_to_iovecs(&guest_ranges, desc_chain.memory())
+                Ok(())
             })();
 
-            let mut iovecs = match parse_result {
-                Ok(iovecs) => iovecs,
-                Err(e) => {
-                    // Surface the bad descriptor to the guest with len 0 so the
-                    // used ring stays consistent before bailing.
-                    queue
-                        .add_used(desc_chain.memory(), desc_chain.head_index(), 0)
-                        .map_err(NetQueuePairError::QueueAddUsed)?;
-                    return Err(e);
-                }
-            };
-
-            if Self::tx_is_header_valid(&header, header_len, self.acked_features) {
-                iovecs.insert(
-                    0,
-                    libc::iovec {
-                        iov_base: header.as_mut_ptr().cast(),
-                        iov_len: header.len(),
-                    },
-                );
-            } else {
-                // Do not send invalid guest packets to TAP.
-                debug!("Dropping TX packets due to invalid header");
-                iovecs.clear();
+            if let Err(e) = parse_result {
+                // Surface the bad descriptor to the guest with len 0 so the
+                // used ring stays consistent before bailing.
+                queue
+                    .add_used(desc_chain.memory(), desc_chain.head_index(), 0)
+                    .map_err(NetQueuePairError::QueueAddUsed)?;
+                return Err(e);
             }
 
-            let bytes_sent = if iovecs.is_empty() {
+            let mut header = [0u8; size_of::<virtio_net_hdr_v1>()];
+            let header_len = header.len().min(self.frame.len());
+            header[..header_len].copy_from_slice(&self.frame[..header_len]);
+
+            // Only send frames whose header matches the negotiated offloads,
+            // and complete their checksum in the private copy first, so the
+            // kernel never sees checksum coordinates chosen by the guest.
+            let send = Self::tx_is_header_valid(&header, header_len, self.acked_features)
+                && prepare_tx_frame(&mut self.frame);
+            if !send {
+                // Do not send invalid guest packets to TAP.
+                debug!("Dropping TX packets due to invalid header");
+            }
+
+            let bytes_sent = if !send {
                 0
             } else {
-                // SAFETY: The iovecs refer to checked guest memory ranges and
-                // the private header. All remain valid for the duration of the write.
-                let result = unsafe {
-                    libc::writev(
-                        tap.as_raw_fd() as libc::c_int,
-                        iovecs.as_ptr(),
-                        iovecs.len() as libc::c_int,
-                    )
+                let iovec = libc::iovec {
+                    iov_base: self.frame.as_mut_ptr().cast(),
+                    iov_len: self.frame.len(),
                 };
+                // SAFETY: The private frame and its iovec remain valid for the
+                // synchronous writev call. Neither points into guest memory.
+                let result = unsafe { libc::writev(tap.as_raw_fd() as libc::c_int, &iovec, 1) };
 
                 if result < 0 {
                     let e = io::Error::last_os_error();
@@ -271,6 +261,78 @@ impl TxVirtio {
 
         Ok(retry_write)
     }
+}
+
+// Bound the reusable allocation while allowing 64 KiB GSO and BIG TCP frames.
+const MAX_TX_FRAME_LEN: usize = 1024 * 1024;
+
+/// Complete guest checksum requests in a private snapshot before writing to TAP.
+/// The kernel receives GSO metadata, but no guest checksum coordinates or flags.
+fn prepare_tx_frame(frame: &mut [u8]) -> bool {
+    let header_len = vnet_hdr_len();
+    if frame.len() < header_len + 14 || frame.len() > MAX_TX_FRAME_LEN {
+        return false;
+    }
+    let (header, packet) = frame.split_at_mut(header_len);
+    if u32::from(header[0]) & !(VIRTIO_NET_HDR_F_NEEDS_CSUM | VIRTIO_NET_HDR_F_DATA_VALID) != 0 {
+        return false;
+    }
+    let gso = u32::from(header[1]) & !VIRTIO_NET_HDR_GSO_ECN;
+    match gso {
+        VIRTIO_NET_HDR_GSO_NONE => {
+            if u32::from(header[1]) != VIRTIO_NET_HDR_GSO_NONE {
+                return false;
+            }
+        }
+        VIRTIO_NET_HDR_GSO_TCPV4 | VIRTIO_NET_HDR_GSO_TCPV6 | VIRTIO_NET_HDR_GSO_UDP => {
+            if u16::from_le_bytes([header[4], header[5]]) == 0
+                || (gso == VIRTIO_NET_HDR_GSO_UDP
+                    && u32::from(header[1]) & VIRTIO_NET_HDR_GSO_ECN != 0)
+            {
+                return false;
+            }
+        }
+        // UDP_L4 requires NEEDS_CSUM in the kernel and is not advertised.
+        _ => return false,
+    }
+
+    if u32::from(header[0]) & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0 {
+        let start = usize::from(u16::from_le_bytes([header[6], header[7]]));
+        let offset = usize::from(u16::from_le_bytes([header[8], header[9]]));
+        let target = start + offset;
+        if target + 2 > packet.len() {
+            return false;
+        }
+        // The guest supplies the pseudoheader seed in the checksum field.
+        // All reads and writes use the same private snapshot, even if the guest
+        // changes its descriptors or packet while it is being copied.
+        let checksum = checksum(&packet[start..]);
+        packet[target..target + 2].copy_from_slice(&checksum.to_be_bytes());
+    }
+    header[0] = 0;
+    header[6..12].fill(0);
+    true
+}
+
+fn checksum(data: &[u8]) -> u16 {
+    let mut words = data.chunks_exact(4);
+    // MAX_TX_FRAME_LEN bounds this sum below u64::MAX.
+    let mut sum: u64 = words
+        .by_ref()
+        .map(|word| u64::from(u32::from_be_bytes(word.try_into().unwrap())))
+        .sum();
+    let remainder = words.remainder();
+    if remainder.len() >= 2 {
+        sum += u64::from(u16::from_be_bytes([remainder[0], remainder[1]]));
+    }
+    if remainder.len() % 2 != 0 {
+        sum += u64::from(*remainder.last().unwrap()) << 8;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    let result = !(sum as u16);
+    if result == 0 { 0xffff } else { result }
 }
 
 #[derive(Clone)]
@@ -646,7 +708,6 @@ mod tests {
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixDatagram;
 
-    use virtio_bindings::virtio_net::VIRTIO_NET_HDR_F_DATA_VALID;
     use virtio_bindings::virtio_ring::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
     use virtio_queue::desc::RawDescriptor;
     use virtio_queue::desc::split::Descriptor;
@@ -886,5 +947,47 @@ mod tests {
         let mut buf = [0u8; 16];
         mem.read_slice(&mut buf, GuestAddress(BUF0)).unwrap();
         assert_eq!(buf, [CANARY; 16]);
+    }
+}
+
+#[cfg(test)]
+mod tx_tests {
+    use super::*;
+
+    #[test]
+    fn completes_checksum_and_preserves_gso() {
+        let mut packet = [
+            0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x02, 0x08, 0x00,
+            0x45, 0x00, 0x00, 0x49, 0x00, 0x64, 0x40, 0x00, 0x40, 0x06, 0xad, 0x22, 0xc6, 0x12,
+            0x00, 0x02, 0xc6, 0x12, 0x01, 0x02, 0x9c, 0x40, 0x01, 0xbb, 0x00, 0x00, 0x00, 0x64,
+            0x00, 0x00, 0x00, 0x01, 0x50, 0x18, 0xff, 0xff, 0x8d, 0x64, 0x00, 0x00, 0x00, 0x01,
+            0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+            0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d,
+            0x1e, 0x1f, 0x20,
+        ];
+        let mut frame = vec![1, 1, 54, 0, 0x8c, 5, 34, 0, 16, 0, 0xff, 0xff];
+        frame.extend_from_slice(&packet);
+        assert!(prepare_tx_frame(&mut frame));
+        assert_eq!(&frame[..6], &[0, 1, 54, 0, 0x8c, 5]);
+        assert_eq!(&frame[6..12], &[0; 6]);
+        packet[50..52].copy_from_slice(&[0x73, 0x21]);
+        assert_eq!(&frame[vnet_hdr_len()..], &packet);
+        assert_eq!(checksum(&[0, 1, 0xf2, 3, 0xf4, 0xf5, 0xf6, 0xf7]), 0x220d);
+        assert_eq!(checksum(&[0xff, 0xff]), 0xffff);
+        assert_eq!(checksum(&[0x12, 0x34, 0x56]), 0x97cb);
+    }
+
+    #[test]
+    fn rejects_truncated_frames_and_invalid_checksum_offsets() {
+        for len in 0..vnet_hdr_len() + 14 {
+            assert!(!prepare_tx_frame(&mut vec![0; len]));
+        }
+        let mut frame = vec![0; vnet_hdr_len() + 14];
+        frame[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM as u8;
+        for (start, offset) in [(14u16, 0u16), (0, 13), (u16::MAX, u16::MAX)] {
+            frame[6..8].copy_from_slice(&start.to_le_bytes());
+            frame[8..10].copy_from_slice(&offset.to_le_bytes());
+            assert!(!prepare_tx_frame(&mut frame));
+        }
     }
 }
