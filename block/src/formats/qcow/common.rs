@@ -130,9 +130,20 @@ pub(super) fn cow_write_sync(
         let remaining_in_cluster = (cluster_size - intra_offset) as usize;
         let count = min(total_len - buf_offset, remaining_in_cluster);
 
+        // Skip the backing read when the overlay already holds this cluster.
+        let partial = intra_offset != 0 || count < cluster_size as usize;
+        let overlay_has_cluster = partial
+            && backing_file.is_some()
+            && matches!(
+                metadata
+                    .map_clusters_for_read(curr_addr, count, true)
+                    .map_err(AsyncIoError::WriteVectored)?
+                    .first(),
+                Some(super::metadata::ClusterReadMapping::Allocated { .. })
+            );
         let backing_data = if let Some(backing) = backing_file
             .as_ref()
-            .filter(|_| intra_offset != 0 || count < cluster_size as usize)
+            .filter(|_| partial && !overlay_has_cluster)
         {
             let cluster_begin = curr_addr - intra_offset;
             let mut data = vec![0u8; cluster_size as usize];
