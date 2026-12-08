@@ -106,6 +106,26 @@ impl QcowAsync {
         }
     }
 
+    /// Host offset of the request when every cluster it touches is already
+    /// allocated in this image and the clusters sit back to back in the file.
+    fn contiguous_allocated(mappings: &[ClusterReadMapping], total_len: usize) -> Option<u64> {
+        let mut iter = mappings.iter();
+        let (start, mut next, mut sum) = match iter.next()? {
+            ClusterReadMapping::Allocated { offset, length } => (*offset, *offset + *length, *length),
+            _ => return None,
+        };
+        for m in iter {
+            match m {
+                ClusterReadMapping::Allocated { offset, length } if *offset == next => {
+                    next += *length;
+                    sum += *length;
+                }
+                _ => return None,
+            }
+        }
+        (sum as usize == total_len).then_some(start)
+    }
+
     fn complete_write_operation_sync(
         &mut self,
         op: AsyncIoOperation,
@@ -266,14 +286,9 @@ impl QcowAsync {
         // 4096 byte sector device), so O_DIRECT reads fall through to the
         // alignment aware synchronous path instead.
         if !data_file.file().is_direct()
-            && mappings.len() == 1
-            && let ClusterReadMapping::Allocated {
-                offset: host_offset,
-                length,
-            } = &mappings[0]
-            && *length as usize == total_len
+            && let Some(host_offset) = Self::contiguous_allocated(&mappings, total_len)
         {
-            return Ok(Some(*host_offset));
+            return Ok(Some(host_offset));
         }
 
         scatter_read_sync(mappings, op, data_file, backing_file, cluster_size, decoder)?;
