@@ -657,6 +657,103 @@ impl BlockEpollHandler {
         Ok(())
     }
 
+    // Experiment: tell the driver not to kick while this thread watches the ring.
+    fn suppress_avail_notification(&mut self) {
+        let mem = self.mem.memory();
+        if !self.queue.event_idx_enabled() {
+            let _ = self.queue.disable_notification(mem.deref());
+            return;
+        }
+        // avail_event sits right after the used ring entries.
+        let addr = self.queue.used_ring() + 4 + 8 * u64::from(self.queue.size());
+        let val = self.queue.next_avail().wrapping_sub(1);
+        let _ = mem.write_obj(u16::to_le(val), vm_memory::GuestAddress(addr));
+    }
+
+    // Experiment: when requests arrive back to back, keep checking the ring
+    // for a short window so the guest neither kicks nor waits for a wake-up.
+    fn poll_ring(&mut self) -> result::Result<(), EpollHelperError> {
+        let poll_ns = disk_ring_poll_ns();
+        if poll_ns == 0 {
+            return Ok(());
+        }
+        let window = Duration::from_nanos(poll_ns);
+        let start = Instant::now();
+        let recent = RP_LAST_DONE
+            .with(|c| c.get())
+            .is_some_and(|t| start.duration_since(t) <= window * 4);
+        RP_LAST_DONE.with(|c| c.set(Some(start)));
+        let backing_off = RP_BACKOFF_UNTIL
+            .with(|c| c.get())
+            .is_some_and(|t| start < t);
+        if !recent || backing_off {
+            return Ok(());
+        }
+        let stall = Duration::from_micros(disk_ring_stall_us());
+        let max_stay = Duration::from_micros(disk_ring_max_stay_us());
+        let mut deadline = start + window;
+        loop {
+            let iter_start = Instant::now();
+            // Leave when the rate limiter blocks, and at least once per
+            // `max_stay`, so the other events of this thread (pause, kill,
+            // rate limiter) are never starved by back-to-back requests.
+            if iter_start.duration_since(start) >= max_stay
+                || self.rate_limiter.as_ref().is_some_and(|r| r.is_blocked())
+            {
+                break;
+            }
+            self.suppress_avail_notification();
+            let has_new = {
+                let mem = self.mem.memory();
+                self.queue
+                    .avail_idx(mem.deref(), Ordering::Acquire)
+                    .map(|i| i.0 != self.queue.next_avail())
+                    .unwrap_or(false)
+            };
+            let mut busy = false;
+            if has_new {
+                // Only count this pass as busy when a request was taken.
+                let next_avail = self.queue.next_avail();
+                self.process_queue_submit_and_signal()?;
+                busy = self.queue.next_avail() != next_avail;
+            }
+            if !self.inflight_requests.is_empty() {
+                let before = self.inflight_requests.len();
+                if let Err(e) = self.process_queue_complete() {
+                    warn!("Failed to process queue (complete): {e:?}");
+                }
+                if self.inflight_requests.len() < before {
+                    self.try_signal_used_queue()?;
+                    busy = true;
+                }
+            }
+            let now = Instant::now();
+            if busy {
+                deadline = now + window;
+                RP_LAST_DONE.with(|c| c.set(Some(now)));
+            } else {
+                // An idle pass that took this long means a vCPU needs this CPU:
+                // stop watching for a while and go back to kicks.
+                if now.duration_since(iter_start) > stall {
+                    RP_BACKOFF_UNTIL.with(|c| c.set(Some(now + Duration::from_millis(10))));
+                    break;
+                }
+                if now >= deadline {
+                    break;
+                }
+            }
+            std::hint::spin_loop();
+        }
+        let more = {
+            let mem = self.mem.memory();
+            self.queue.enable_notification(mem.deref()).unwrap_or(true)
+        };
+        if more {
+            self.process_queue_submit_and_signal()?;
+        }
+        Ok(())
+    }
+
     fn signal_used_queue(&self) -> result::Result<(), DeviceError> {
         self.interrupt_cb
             .trigger(VirtioInterruptType::Queue(self.queue_index))
@@ -728,6 +825,7 @@ impl EpollHelperHandler for BlockEpollHandler {
                 // Process the queue only when the rate limit is not reached
                 if !rate_limit_reached {
                     self.process_queue_submit_and_signal()?;
+                    self.poll_ring()?;
                 }
             }
             COMPLETION_EVENT => {
@@ -746,6 +844,7 @@ impl EpollHelperHandler for BlockEpollHandler {
                 // Process the queue only when the rate limit is not reached
                 if !rate_limit_reached {
                     self.process_queue_submit_and_signal()?;
+                    self.poll_ring()?;
                 }
             }
             RATE_LIMITER_EVENT => {
@@ -1945,4 +2044,40 @@ mod tests {
             VIRTIO_BLK_S_IOERR as u8
         );
     }
+}
+
+thread_local! {
+    static RP_LAST_DONE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    static RP_BACKOFF_UNTIL: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+fn disk_ring_stall_us() -> u64 {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("CH_DISK_RING_STALL_US")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(1000)
+    })
+}
+
+fn disk_ring_max_stay_us() -> u64 {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("CH_DISK_RING_MAX_STAY_US")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(1000)
+    })
+}
+
+fn disk_ring_poll_ns() -> u64 {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("CH_DISK_RING_POLL_US")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0)
+            * 1000
+    })
 }
