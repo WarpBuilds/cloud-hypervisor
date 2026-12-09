@@ -379,6 +379,8 @@ impl Serialize for PciDeviceInfo {
 
 pub fn feature_list() -> Vec<String> {
     vec![
+        // Not a build feature: tells a client that disks take `poll_us`.
+        "disk_poll".to_string(),
         #[cfg(feature = "dbus_api")]
         "dbus_api".to_string(),
         #[cfg(feature = "dhat-heap")]
