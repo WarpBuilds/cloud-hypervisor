@@ -56,7 +56,7 @@ use super::{
 use crate::device::ActivationContext;
 use crate::seccomp_filters::Thread;
 use crate::thread_helper::PauseCommon;
-use crate::{GuestMemory, VirtioInterrupt};
+use crate::{GuestMemory, QueueThreadPlacement, QueueThreadPlacer, VirtioInterrupt};
 
 const SECTOR_SHIFT: u8 = 9;
 pub const SECTOR_SIZE: u64 = 0x01 << SECTOR_SHIFT;
@@ -76,6 +76,9 @@ pub const MINIMUM_BLOCK_QUEUE_SIZE: u16 = 2;
 // Longest time a queue thread watches the ring before it serves its other
 // events again.
 const POLL_MAX_STAY: Duration = Duration::from_millis(1);
+
+// How often a queue thread that polls looks again at where it should run.
+const PLACEMENT_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Error, Debug)]
 pub enum Error {
@@ -197,6 +200,11 @@ struct BlockEpollHandler {
     poll_window: Option<Duration>,
     // When this thread last looked at the ring for a watch, or did work in one.
     last_poll: Option<Instant>,
+    // Decides where this thread runs and whether it may poll there.
+    queue_placer: Option<Arc<dyn QueueThreadPlacer>>,
+    // The placement in effect, and when to look at it again.
+    placement: Option<QueueThreadPlacement>,
+    placement_check: Option<Instant>,
 }
 
 fn has_feature(features: u64, feature_flag: u64) -> bool {
@@ -686,6 +694,10 @@ impl BlockEpollHandler {
             return Ok(());
         };
         let start = Instant::now();
+        self.refresh_placement(start);
+        if self.placement.as_ref().is_some_and(|p| !p.poll) {
+            return Ok(());
+        }
         let back_to_back = self
             .last_poll
             .is_some_and(|t| start.duration_since(t) <= window * 4);
@@ -755,34 +767,63 @@ impl BlockEpollHandler {
             })
     }
 
-    fn set_queue_thread_affinity(&self) {
-        // Prepare the CPU set the current queue thread is expected to run onto.
-        let cpuset = self.host_cpus.as_ref().map(|host_cpus| {
-            // SAFETY: all zeros is a valid pattern
-            let mut cpuset: libc::cpu_set_t = unsafe { mem::zeroed() };
+    fn set_thread_affinity(queue_index: u16, host_cpus: &[usize]) {
+        // SAFETY: all zeros is a valid pattern
+        let mut cpuset: libc::cpu_set_t = unsafe { mem::zeroed() };
+        // SAFETY: FFI call, trivially safe
+        unsafe { libc::CPU_ZERO(&mut cpuset) };
+        for host_cpu in host_cpus {
             // SAFETY: FFI call, trivially safe
-            unsafe { libc::CPU_ZERO(&mut cpuset) };
-            for host_cpu in host_cpus {
-                // SAFETY: FFI call, trivially safe
-                unsafe { libc::CPU_SET(*host_cpu, &mut cpuset) };
-            }
-            cpuset
-        });
+            unsafe { libc::CPU_SET(*host_cpu, &mut cpuset) };
+        }
 
         // Schedule the thread to run on the expected CPU set
-        if let Some(cpuset) = cpuset.as_ref() {
-            let cpuset: *const libc::cpu_set_t = cpuset;
-            // SAFETY: FFI call with correct arguments
-            let ret = unsafe { libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), cpuset) };
+        let cpuset: *const libc::cpu_set_t = &cpuset;
+        // SAFETY: FFI call with correct arguments
+        let ret = unsafe { libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), cpuset) };
 
-            if ret != 0 {
-                error!(
-                    "Failed scheduling the virtqueue thread {} on the expected CPU set: {}",
-                    self.queue_index,
-                    io::Error::last_os_error()
-                );
-            }
+        if ret != 0 {
+            error!(
+                "Failed scheduling the virtqueue thread {} on the expected CPU set: {}",
+                queue_index,
+                io::Error::last_os_error()
+            );
         }
+    }
+
+    // Asks the placer where this thread should run, and moves there.
+    fn update_placement(&mut self) {
+        let Some(placer) = self.queue_placer.as_ref() else {
+            return;
+        };
+        let msi = self
+            .interrupt_cb
+            .msi_config(VirtioInterruptType::Queue(self.queue_index));
+        let placement = placer.place(self.queue_index, msi, self.host_cpus.as_deref());
+        if self.placement.as_ref() == Some(&placement) {
+            return;
+        }
+        if let Some(host_cpus) = placement.host_cpus.as_deref() {
+            Self::set_thread_affinity(self.queue_index, host_cpus);
+        }
+        info!(
+            "virtqueue thread {}: host CPUs {:?}, polling {}",
+            self.queue_index,
+            placement.host_cpus,
+            if placement.poll { "on" } else { "off" }
+        );
+        self.placement = Some(placement);
+    }
+
+    // The guest may not have set up the interrupt of the queue yet when the
+    // device is activated, and it can move it later, so the placement is
+    // looked at again from time to time.
+    fn refresh_placement(&mut self, now: Instant) {
+        if self.queue_placer.is_none() || self.placement_check.is_some_and(|t| now < t) {
+            return;
+        }
+        self.placement_check = Some(now + PLACEMENT_CHECK_INTERVAL);
+        self.update_placement();
     }
 
     fn run(&mut self, pause_common: &PauseCommon) -> result::Result<(), EpollHelperError> {
@@ -792,7 +833,11 @@ impl BlockEpollHandler {
         if let Some(rate_limiter) = &self.rate_limiter {
             helper.add_event(rate_limiter.as_raw_fd(), RATE_LIMITER_EVENT)?;
         }
-        self.set_queue_thread_affinity();
+        if self.queue_placer.is_some() {
+            self.update_placement();
+        } else if let Some(host_cpus) = self.host_cpus.as_deref() {
+            Self::set_thread_affinity(self.queue_index, host_cpus);
+        }
         helper.run(pause_common, self)?;
 
         Ok(())
@@ -882,6 +927,7 @@ pub struct Block {
     serial: Box<[u8]>,
     queue_affinity: BTreeMap<u16, Box<[usize]>>,
     poll_window: Option<Duration>,
+    queue_placer: Option<Arc<dyn QueueThreadPlacer>>,
     lock_granularity_choice: LockGranularityChoice,
     device_status: Arc<AtomicU8>,
     active_request_count: Arc<AtomicUsize>,
@@ -918,6 +964,7 @@ impl Block {
         lock_granularity: LockGranularityChoice,
         guest_block_size: Option<u32>,
         poll_us: Option<u32>,
+        queue_placer: Option<Arc<dyn QueueThreadPlacer>>,
     ) -> io::Result<Self> {
         let (disk_nsectors, avail_features, acked_features, config, paused) =
             if let Some(state) = state {
@@ -1050,6 +1097,7 @@ impl Block {
             poll_window: poll_us
                 .filter(|us| *us > 0)
                 .map(|us| Duration::from_micros(us.into())),
+            queue_placer,
             lock_granularity_choice: lock_granularity,
             device_status: Arc::new(AtomicU8::new(0)),
             active_request_count: Arc::new(AtomicUsize::new(0)),
@@ -1336,6 +1384,9 @@ impl VirtioDevice for Block {
                 draining_active_requests: Arc::clone(&self.draining_active_requests),
                 poll_window: self.poll_window,
                 last_poll: None,
+                queue_placer: self.queue_placer.clone(),
+                placement: None,
+                placement_check: None,
             };
 
             self.common.spawn_worker(
@@ -1559,6 +1610,7 @@ mod tests {
             LockGranularityChoice::default(),
             None,
             None,
+            None,
         )
         .unwrap()
     }
@@ -1618,6 +1670,9 @@ mod tests {
             acked_features,
             poll_window: None,
             last_poll: None,
+            queue_placer: None,
+            placement: None,
+            placement_check: None,
         }
     }
 
@@ -2108,5 +2163,48 @@ mod tests {
         handler.poll_ring().unwrap();
 
         assert_eq!(vq.used.idx.get(), 0);
+    }
+
+    // Allows polling once `poll` is set, and never moves the thread.
+    struct SwitchPlacer {
+        poll: AtomicBool,
+    }
+    impl QueueThreadPlacer for SwitchPlacer {
+        fn place(
+            &self,
+            _: u16,
+            _: Option<vm_device::interrupt::MsiIrqSourceConfig>,
+            _: Option<&[usize]>,
+        ) -> QueueThreadPlacement {
+            QueueThreadPlacement {
+                host_cpus: None,
+                poll: self.poll.load(Ordering::Relaxed),
+            }
+        }
+    }
+
+    #[test]
+    fn poll_ring_follows_the_placement() {
+        let mem = GuestMemory::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let vq = GuestQ::new(GuestAddress(0x1000), &mem, 4);
+        let mut handler = handler_with_waiting_request(&mem, &vq);
+        let placer = Arc::new(SwitchPlacer {
+            poll: AtomicBool::new(false),
+        });
+        handler.queue_placer = Some(placer.clone());
+        handler.last_poll = Some(Instant::now());
+
+        // The placement says this thread must not poll where it runs.
+        handler.poll_ring().unwrap();
+        assert_eq!(vq.used.idx.get(), 0);
+
+        // A new placement is only picked up at the next check.
+        placer.poll.store(true, Ordering::Relaxed);
+        handler.poll_ring().unwrap();
+        assert_eq!(vq.used.idx.get(), 0);
+
+        handler.placement_check = None;
+        handler.poll_ring().unwrap();
+        assert_eq!(vq.used.idx.get(), 1);
     }
 }

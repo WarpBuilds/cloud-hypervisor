@@ -56,6 +56,27 @@ pub trait VirtioInterrupt: Send + Sync {
     }
 }
 
+/// Where the thread that serves a virtqueue runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueueThreadPlacement {
+    /// Host CPUs the thread runs on. `None` leaves its affinity alone.
+    pub host_cpus: Option<Box<[usize]>>,
+    /// Whether the thread may poll its queue there.
+    pub poll: bool,
+}
+
+/// Decides where the thread that serves a virtqueue runs.
+pub trait QueueThreadPlacer: Send + Sync {
+    /// `msi` is the queue interrupt as the guest programmed it. `host_cpus`
+    /// are the host CPUs the configuration gives to the thread of this queue.
+    fn place(
+        &self,
+        queue_index: u16,
+        msi: Option<MsiIrqSourceConfig>,
+        host_cpus: Option<&[usize]>,
+    ) -> QueueThreadPlacement;
+}
+
 #[derive(Clone)]
 pub struct VirtioSharedMemory {
     pub offset: u64,

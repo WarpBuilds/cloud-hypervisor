@@ -141,6 +141,33 @@ helps workloads made of many short requests. The thread uses host CPU time
 while it watches, and goes back to sleep once nothing has arrived for that
 long. Polling is off unless `poll_us` is given, and `poll_us=0` keeps it off.
 
+Polling only pays off when the queue thread and the vCPU that uses the queue
+can run at the same time. On two host CPUs of the same physical core they take
+the core from each other, and the guest gets slower. So when vCPUs are pinned
+with `--cpus affinity`, a disk with `poll_us` places its queue threads itself:
+
+- The vCPU that uses a queue is the one the guest sends the interrupt of that
+  queue to. The device reads it from the interrupt the guest set up, and looks
+  again about once per second, so it follows whatever queue layout the guest
+  chooses.
+- The queue thread runs on a host CPU of the VM that belongs to another
+  physical core than that vCPU, and polls there.
+- A VM whose vCPUs all share one physical core has no such host CPU. Its queue
+  threads do not poll, and run on another host CPU of the VM than their vCPU
+  where there is one.
+- A queue listed in `queue_affinity` keeps the host CPUs given there. It polls
+  unless those can share a physical core with its vCPU.
+
+With `--cpus core_scheduling=vm` or `vcpu` only the vCPU threads carry the core
+scheduling cookie, so the host never runs a queue thread and a vCPU on the same
+physical core at once. A queue thread is then placed in the same way but does
+not poll, unless `queue_affinity` puts it on a core that no vCPU is pinned to. To
+poll on the cores of the VM, use `core_scheduling=off`; a cookie given to the
+whole process from outside keeps VMs apart in the same way.
+
+Without pinned vCPUs the host scheduler places the threads, and the queue
+threads poll as asked.
+
 Raw and fixed VHD data requests under `direct=on` must have offsets and total
 lengths aligned to the backing file's direct I/O requirement. Unaligned requests
 return a virtio-block I/O error, including reads from read-only disks. Unaligned

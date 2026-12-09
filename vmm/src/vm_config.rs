@@ -497,6 +497,14 @@ impl ApplyLandlock for DiskConfig {
         if let Some(path) = &self.path {
             landlock.add_rule_with_access(path, if self.readonly { "r" } else { "rw" })?;
         }
+        if self.poll_us.is_some() {
+            // The placement of polling queue threads reads the host CPU
+            // topology. Absent falls back to no polling.
+            let cpus = Path::new("/sys/devices/system/cpu");
+            if cpus.exists() {
+                landlock.add_rule_with_access(cpus, "r")?;
+            }
+        }
         Ok(())
     }
 }

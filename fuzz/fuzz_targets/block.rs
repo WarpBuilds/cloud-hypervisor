@@ -216,6 +216,7 @@ fuzz_target!(|bytes: &[u8]| -> Corpus {
         LockGranularityChoice::default(),
         None,
         None,
+        None,
     )
     .unwrap();
 
