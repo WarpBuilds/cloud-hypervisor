@@ -19,6 +19,7 @@ use log::{error, info, warn};
 use seccompiler::SeccompAction;
 use virtio_bindings::virtio_config::VIRTIO_F_ACCESS_PLATFORM;
 use virtio_queue::Queue;
+use vm_device::interrupt::MsiIrqSourceConfig;
 use vm_memory::GuestMemoryAtomic;
 use vm_migration::{MigratableError, Pausable};
 use vm_virtio::{AccessPlatform, AccessType, VirtioDeviceType};
@@ -48,6 +49,11 @@ pub trait VirtioInterrupt: Send + Sync {
         notifier: Option<EventFd>,
         vm: &dyn hypervisor::Vm,
     ) -> io::Result<()>;
+    /// The MSI message the guest programmed for this interrupt, when the
+    /// interrupt is delivered through an enabled MSI-X vector.
+    fn msi_config(&self, _int_type: VirtioInterruptType) -> Option<MsiIrqSourceConfig> {
+        None
+    }
 }
 
 #[derive(Clone)]

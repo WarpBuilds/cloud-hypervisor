@@ -27,7 +27,7 @@ use virtio_queue::{Queue, QueueT};
 use vm_allocator::{AddressAllocator, SystemAllocator};
 use vm_device::dma_mapping::ExternalDmaMapping;
 use vm_device::interrupt::{
-    InterruptIndex, InterruptManager, InterruptSourceGroup, MsiIrqGroupConfig,
+    InterruptIndex, InterruptManager, InterruptSourceGroup, MsiIrqGroupConfig, MsiIrqSourceConfig,
 };
 use vm_device::{BusDevice, PciBarType, Resource};
 use vm_memory::{
@@ -1019,6 +1019,31 @@ impl VirtioInterrupt for VirtioInterruptMsix {
         self.interrupt_source_group
             .set_notifier(interrupt, eventfd, vm)
     }
+
+    fn msi_config(&self, int_type: VirtioInterruptType) -> Option<MsiIrqSourceConfig> {
+        let vector = match int_type {
+            VirtioInterruptType::Config => self.config_vector.load(Ordering::Acquire),
+            VirtioInterruptType::Queue(queue_index) => *self
+                .queues_vectors
+                .lock()
+                .unwrap()
+                .get(queue_index as usize)?,
+        };
+
+        let config = self.msix_config.lock().unwrap();
+        if !config.enabled() {
+            return None;
+        }
+        // An unassigned vector (VIRTQ_MSI_NO_VECTOR) is out of range as well.
+        let entry = config.table_entries.get(vector as usize)?;
+
+        Some(MsiIrqSourceConfig {
+            high_addr: entry.msg_addr_hi,
+            low_addr: entry.msg_addr_lo,
+            data: entry.msg_data,
+            devid: config.devid,
+        })
+    }
 }
 
 impl PciDevice for VirtioPciDevice {
@@ -1513,6 +1538,39 @@ mod tests {
         intr.queues_vectors.lock().unwrap()[0] = 0;
         intr.msix_config.lock().unwrap().set_msg_ctl(1u16 << 15);
         intr.trigger(VirtioInterruptType::Queue(0)).unwrap();
+    }
+
+    #[test]
+    fn msi_config_returns_the_message_of_the_queue_vector() {
+        let intr = make_msix_interrupt(2);
+        {
+            let mut msix_config = intr.msix_config.lock().unwrap();
+            msix_config.table_entries[1].msg_addr_lo = 0xfee0_3000;
+            msix_config.table_entries[1].msg_data = 0x41;
+        }
+        intr.queues_vectors.lock().unwrap()[0] = 1;
+
+        // Nothing while MSI-X is disabled: the table may hold stale values.
+        assert!(intr.msi_config(VirtioInterruptType::Queue(0)).is_none());
+
+        intr.msix_config.lock().unwrap().set_msg_ctl(1u16 << 15);
+        let msi = intr.msi_config(VirtioInterruptType::Queue(0)).unwrap();
+        assert_eq!(
+            (msi.low_addr, msi.high_addr, msi.data),
+            (0xfee0_3000, 0, 0x41)
+        );
+    }
+
+    #[test]
+    fn msi_config_without_a_usable_vector_returns_none() {
+        let intr = make_msix_interrupt(2);
+        intr.msix_config.lock().unwrap().set_msg_ctl(1u16 << 15);
+
+        // No vector assigned, vector out of range, queue the device lacks.
+        assert!(intr.msi_config(VirtioInterruptType::Queue(0)).is_none());
+        intr.queues_vectors.lock().unwrap()[0] = 0xFFFE;
+        assert!(intr.msi_config(VirtioInterruptType::Queue(0)).is_none());
+        assert!(intr.msi_config(VirtioInterruptType::Queue(7)).is_none());
     }
 
     #[test]
