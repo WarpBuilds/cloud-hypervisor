@@ -488,6 +488,8 @@ pub struct DiskConfig {
     pub lock_granularity: LockGranularityChoice,
     #[serde(default)]
     pub guest_block_size: Option<u32>,
+    #[serde(default)]
+    pub poll_us: Option<u32>,
 }
 
 impl ApplyLandlock for DiskConfig {

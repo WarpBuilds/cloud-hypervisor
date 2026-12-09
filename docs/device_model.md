@@ -133,6 +133,14 @@ With buffered I/O the host page cache absorbs any alignment difference. Under
 `direct=on`, overrides below the backing block size are rejected for writable
 disks and for read-only raw and fixed VHD disks.
 
+The `poll_us` parameter of `--disk` makes a queue thread keep watching its
+queue for that many microseconds after requests arrived back to back, instead
+of going back to sleep at once. While it watches, the guest does not have to
+notify the device and requests do not wait for the thread to wake up, which
+helps workloads made of many short requests. The thread uses host CPU time
+while it watches, and goes back to sleep once nothing has arrived for that
+long. Polling is off unless `poll_us` is given, and `poll_us=0` keeps it off.
+
 Raw and fixed VHD data requests under `direct=on` must have offsets and total
 lengths aligned to the backing file's direct I/O requirement. Unaligned requests
 return a virtio-block I/O error, including reads from read-only disks. Unaligned

@@ -73,6 +73,10 @@ const LATENCY_SCALE: u64 = 10000;
 
 pub const MINIMUM_BLOCK_QUEUE_SIZE: u16 = 2;
 
+// Longest time a queue thread watches the ring before it serves its other
+// events again.
+const POLL_MAX_STAY: Duration = Duration::from_millis(1);
+
 #[derive(Error, Debug)]
 pub enum Error {
     #[error("Failed to complete the request")]
@@ -189,6 +193,10 @@ struct BlockEpollHandler {
     access_platform: Option<Arc<dyn AccessPlatform>>,
     host_cpus: Option<Box<[usize]>>,
     acked_features: u64,
+    // How long to keep watching the ring after back to back requests.
+    poll_window: Option<Duration>,
+    // When this thread last looked at the ring for a watch, or did work in one.
+    last_poll: Option<Instant>,
 }
 
 fn has_feature(features: u64, feature_flag: u64) -> bool {
@@ -657,7 +665,7 @@ impl BlockEpollHandler {
         Ok(())
     }
 
-    // Experiment: tell the driver not to kick while this thread watches the ring.
+    // Tells the driver not to notify this thread while it watches the ring.
     fn suppress_avail_notification(&mut self) {
         let mem = self.mem.memory();
         if !self.queue.event_idx_enabled() {
@@ -670,34 +678,29 @@ impl BlockEpollHandler {
         let _ = mem.write_obj(u16::to_le(val), vm_memory::GuestAddress(addr));
     }
 
-    // Experiment: when requests arrive back to back, keep checking the ring
-    // for a short window so the guest neither kicks nor waits for a wake-up.
+    // When events arrive back to back, keeps watching the avail ring and the
+    // completions for `poll_window` instead of going back to sleep, so the
+    // guest neither notifies nor waits for this thread to wake up.
     fn poll_ring(&mut self) -> result::Result<(), EpollHelperError> {
-        let poll_ns = disk_ring_poll_ns();
-        if poll_ns == 0 {
+        let Some(window) = self.poll_window else {
             return Ok(());
-        }
-        let window = Duration::from_nanos(poll_ns);
+        };
         let start = Instant::now();
-        let recent = RP_LAST_DONE
-            .with(|c| c.get())
+        let back_to_back = self
+            .last_poll
             .is_some_and(|t| start.duration_since(t) <= window * 4);
-        RP_LAST_DONE.with(|c| c.set(Some(start)));
-        let backing_off = RP_BACKOFF_UNTIL
-            .with(|c| c.get())
-            .is_some_and(|t| start < t);
-        if !recent || backing_off {
+        self.last_poll = Some(start);
+        if !back_to_back {
             return Ok(());
         }
-        let stall = Duration::from_micros(disk_ring_stall_us());
-        let max_stay = Duration::from_micros(disk_ring_max_stay_us());
         let mut deadline = start + window;
         loop {
-            let iter_start = Instant::now();
+            let now = Instant::now();
             // Leave when the rate limiter blocks, and at least once per
-            // `max_stay`, so the other events of this thread (pause, kill,
-            // rate limiter) are never starved by back-to-back requests.
-            if iter_start.duration_since(start) >= max_stay
+            // `POLL_MAX_STAY`, so the other events of this thread (pause,
+            // kill, rate limiter) are never starved by back to back requests.
+            if now >= deadline
+                || now.duration_since(start) >= POLL_MAX_STAY
                 || self.rate_limiter.as_ref().is_some_and(|r| r.is_blocked())
             {
                 break;
@@ -712,7 +715,6 @@ impl BlockEpollHandler {
             };
             let mut busy = false;
             if has_new {
-                // Only count this pass as busy when a request was taken.
                 let next_avail = self.queue.next_avail();
                 self.process_queue_submit_and_signal()?;
                 busy = self.queue.next_avail() != next_avail;
@@ -727,20 +729,10 @@ impl BlockEpollHandler {
                     busy = true;
                 }
             }
-            let now = Instant::now();
             if busy {
+                let now = Instant::now();
                 deadline = now + window;
-                RP_LAST_DONE.with(|c| c.set(Some(now)));
-            } else {
-                // An idle pass that took this long means a vCPU needs this CPU:
-                // stop watching for a while and go back to kicks.
-                if now.duration_since(iter_start) > stall {
-                    RP_BACKOFF_UNTIL.with(|c| c.set(Some(now + Duration::from_millis(10))));
-                    break;
-                }
-                if now >= deadline {
-                    break;
-                }
+                self.last_poll = Some(now);
             }
             std::hint::spin_loop();
         }
@@ -889,6 +881,7 @@ pub struct Block {
     exit_evt: EventFd,
     serial: Box<[u8]>,
     queue_affinity: BTreeMap<u16, Box<[usize]>>,
+    poll_window: Option<Duration>,
     lock_granularity_choice: LockGranularityChoice,
     device_status: Arc<AtomicU8>,
     active_request_count: Arc<AtomicUsize>,
@@ -924,6 +917,7 @@ impl Block {
         sparse: bool,
         lock_granularity: LockGranularityChoice,
         guest_block_size: Option<u32>,
+        poll_us: Option<u32>,
     ) -> io::Result<Self> {
         let (disk_nsectors, avail_features, acked_features, config, paused) =
             if let Some(state) = state {
@@ -1053,6 +1047,9 @@ impl Block {
             exit_evt,
             serial,
             queue_affinity,
+            poll_window: poll_us
+                .filter(|us| *us > 0)
+                .map(|us| Duration::from_micros(us.into())),
             lock_granularity_choice: lock_granularity,
             device_status: Arc::new(AtomicU8::new(0)),
             active_request_count: Arc::new(AtomicUsize::new(0)),
@@ -1337,6 +1334,8 @@ impl VirtioDevice for Block {
                 acked_features: self.common.acked_features,
                 active_request_count: Arc::clone(&self.active_request_count),
                 draining_active_requests: Arc::clone(&self.draining_active_requests),
+                poll_window: self.poll_window,
+                last_poll: None,
             };
 
             self.common.spawn_worker(
@@ -1559,6 +1558,7 @@ mod tests {
             true,
             LockGranularityChoice::default(),
             None,
+            None,
         )
         .unwrap()
     }
@@ -1616,6 +1616,8 @@ mod tests {
             access_platform: None,
             host_cpus: None,
             acked_features,
+            poll_window: None,
+            last_poll: None,
         }
     }
 
@@ -2044,40 +2046,67 @@ mod tests {
             VIRTIO_BLK_S_IOERR as u8
         );
     }
-}
 
-thread_local! {
-    static RP_LAST_DONE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
-    static RP_BACKOFF_UNTIL: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
-}
+    /// A handler with one GET_ID request waiting in the avail ring that no
+    /// notification announced.
+    fn handler_with_waiting_request(
+        mem: &GuestMemory,
+        vq: &GuestQ<'_, GuestMemory>,
+    ) -> BlockEpollHandler {
+        mem.write_obj(VIRTIO_BLK_T_GET_ID, GuestAddress(REQ_HDR_ADDR))
+            .unwrap();
+        let next = VRING_DESC_F_NEXT as u16;
+        let write = VRING_DESC_F_WRITE as u16;
+        vq.dtable[0].set(REQ_HDR_ADDR, 16, next, 1);
+        vq.dtable[1].set(REQ_DATA_ADDR, VIRTIO_BLK_ID_BYTES, next | write, 2);
+        vq.dtable[2].set(REQ_STATUS_ADDR, 1, write, 0);
+        vq.avail.ring[0].set(0);
+        vq.avail.idx.set(1);
+        let mut handler = make_handler(vq.create_queue(), mem, 0);
+        handler.poll_window = Some(Duration::from_millis(100));
+        handler
+    }
 
-fn disk_ring_stall_us() -> u64 {
-    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("CH_DISK_RING_STALL_US")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(1000)
-    })
-}
+    #[test]
+    fn poll_ring_takes_a_request_without_notification() {
+        let mem = GuestMemory::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let vq = GuestQ::new(GuestAddress(0x1000), &mem, 4);
+        let mut handler = handler_with_waiting_request(&mem, &vq);
+        handler.last_poll = Some(Instant::now());
 
-fn disk_ring_max_stay_us() -> u64 {
-    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("CH_DISK_RING_MAX_STAY_US")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(1000)
-    })
-}
+        handler.poll_ring().unwrap();
 
-fn disk_ring_poll_ns() -> u64 {
-    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("CH_DISK_RING_POLL_US")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0)
-            * 1000
-    })
+        assert_eq!(vq.used.idx.get(), 1);
+        // The driver is asked to notify again once the watch is over.
+        assert_eq!(vq.used.flags.get(), 0);
+    }
+
+    #[test]
+    fn poll_ring_waits_for_back_to_back_events() {
+        let mem = GuestMemory::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let vq = GuestQ::new(GuestAddress(0x1000), &mem, 4);
+        let mut handler = handler_with_waiting_request(&mem, &vq);
+
+        // First event after an idle time: remembered, but no watch yet.
+        handler.poll_ring().unwrap();
+        assert_eq!(vq.used.idx.get(), 0);
+        assert!(handler.last_poll.is_some());
+
+        // An event that follows closely starts the watch.
+        handler.poll_ring().unwrap();
+        assert_eq!(vq.used.idx.get(), 1);
+    }
+
+    #[test]
+    fn poll_ring_is_off_without_a_window() {
+        let mem = GuestMemory::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let vq = GuestQ::new(GuestAddress(0x1000), &mem, 4);
+        let mut handler = handler_with_waiting_request(&mem, &vq);
+        handler.poll_window = None;
+        handler.last_poll = Some(Instant::now());
+
+        handler.poll_ring().unwrap();
+
+        assert_eq!(vq.used.idx.get(), 0);
+    }
 }

@@ -1359,6 +1359,8 @@ components:
           $ref: "#/components/schemas/LockGranularity"
         guest_block_size:
           type: integer
+        poll_us:
+          type: integer
 
     NetConfig:
       type: object
