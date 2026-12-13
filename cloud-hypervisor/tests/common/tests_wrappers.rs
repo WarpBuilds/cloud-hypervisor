@@ -1784,6 +1784,58 @@ pub(crate) fn _test_virtio_queue_affinity(guest: &Guest) {
     handle_child_output(r, &output);
 }
 
+pub(crate) fn _test_virtio_block_poll(guest: &Guest) {
+    // The vCPU affinity of the guest needs 4 host CPUs.
+    let host_cpus_count = exec_host_command_output("nproc");
+    assert!(
+        String::from_utf8_lossy(&host_cpus_count.stdout)
+            .trim()
+            .parse::<u16>()
+            .unwrap_or(0)
+            >= 4
+    );
+
+    let mut child = GuestCommand::new(guest)
+        .default_cpus_with_affinity()
+        .default_memory()
+        .default_kernel_cmdline()
+        .args([
+            "--disk",
+            format!(
+                "path={},num_queues=2,poll_us=50,image_type=raw",
+                guest.disk_config.disk(DiskType::OperatingSystem).unwrap()
+            )
+            .as_str(),
+        ])
+        .default_cloudinit_disk()
+        .default_net()
+        .capture_output()
+        .spawn()
+        .unwrap();
+
+    let r = panic::catch_unwind(|| {
+        guest.wait_vm_boot().unwrap();
+
+        // Direct I/O in small blocks keeps the requests coming back to back,
+        // so the queue threads poll while the data goes to the disk and back.
+        let checksums = guest
+            .ssh_command(
+                "dd if=/dev/urandom of=/dev/shm/poll.src bs=4k count=8192 status=none && \
+                 dd if=/dev/shm/poll.src of=poll.bin bs=4k oflag=direct status=none && \
+                 dd if=poll.bin bs=4k iflag=direct status=none | sha256sum && \
+                 sha256sum < /dev/shm/poll.src",
+            )
+            .unwrap();
+        let mut checksums = checksums.lines();
+        let read_back = checksums.next().unwrap();
+        assert_eq!(Some(read_back), checksums.next());
+    });
+
+    kill_child(&mut child);
+    let output = child.wait_with_output().unwrap();
+    handle_child_output(r, &output);
+}
+
 pub(crate) fn _test_pci_msi(guest: &Guest) {
     let mut cmd = GuestCommand::new(guest);
     cmd.default_cpus()

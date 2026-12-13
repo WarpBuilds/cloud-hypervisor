@@ -214,6 +214,12 @@ mod common_parallel {
     }
 
     #[test]
+    fn test_virtio_block_poll() {
+        let guest = basic_regular_guest!(JAMMY_IMAGE_NAME).with_cpu(2);
+        _test_virtio_block_poll(&guest);
+    }
+
+    #[test]
     #[cfg(not(feature = "mshv"))]
     fn test_large_vm() {
         let disk_config = UbuntuDiskConfig::new(JAMMY_IMAGE_NAME.to_string());
