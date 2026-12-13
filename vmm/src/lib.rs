@@ -104,6 +104,7 @@ pub mod migration;
 mod pagemap;
 mod pci_segment;
 mod prefault;
+mod queue_placement;
 pub mod seccomp_filters;
 mod serial_manager;
 mod sigwinch_listener;

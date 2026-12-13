@@ -157,6 +157,7 @@ use crate::interrupt::{LegacyUserspaceInterruptManager, MsiInterruptManager};
 use crate::locked_unix_listener::LockedUnixListener;
 use crate::memory_manager::{Error as MemoryManagerError, MEMORY_MANAGER_ACPI_SIZE, MemoryManager};
 use crate::pci_segment::{PciSegment, PciSegmentState};
+use crate::queue_placement::VcpuAwareQueuePlacer;
 use crate::serial_manager::{Error as SerialManagerError, SerialManager};
 #[cfg(feature = "ivshmem")]
 use crate::vm_config::IvshmemConfig;
@@ -3157,6 +3158,17 @@ impl DeviceManager {
                 .map(|a| (a.queue_index, a.host_cpus.clone()))
                 .collect();
 
+            // A disk that polls gets its queue threads placed with regard to
+            // the vCPUs, see `queue_placement`.
+            let queue_placer = disk_cfg.poll_us.map(|_| {
+                Arc::new(VcpuAwareQueuePlacer::new(
+                    &self.config.lock().unwrap().cpus,
+                    queue_affinity
+                        .values()
+                        .flat_map(|host_cpus| host_cpus.iter().copied()),
+                )) as Arc<dyn virtio_devices::QueueThreadPlacer>
+            });
+
             let mut virtio_block = virtio_devices::Block::new(
                 id.clone(),
                 disk,
@@ -3182,6 +3194,7 @@ impl DeviceManager {
                 disk_cfg.lock_granularity,
                 disk_cfg.guest_block_size,
                 disk_cfg.poll_us,
+                queue_placer,
             )
             .map_err(DeviceManagerError::CreateVirtioBlock)?;
 
