@@ -499,6 +499,9 @@ pub enum ValidationError {
     /// The vhost-user backend provides the virtio config space
     #[error("guest_block_size is not supported with vhost-user")]
     VhostUserGuestBlockSizeNotSupported,
+    /// The vhost-user backend runs the queues
+    #[error("poll_us is not supported with vhost-user")]
+    VhostUserPollNotSupported,
     /// The specified I/O port was invalid. It should be provided in hex, such as `0xe9`.
     #[cfg(target_arch = "x86_64")]
     #[error("The IO port was not properly provided in hex or a `0x` prefix is missing: {0}")]
@@ -1753,7 +1756,7 @@ impl DiskConfig {
         queue_affinity=<list_of_queue_indices_with_their_associated_cpuset>,\
         serial=<serial_number>,backing_files=on|off,sparse=on|off,\
         image_type=<raw,qcow2,vhd,vhdx,vmdk>,lock_granularity=byte-range|full,\
-        guest_block_size=<size_in_bytes>\"";
+        guest_block_size=<size_in_bytes>,poll_us=<microseconds>\"";
 
     pub fn parse(disk: &str) -> Result<Self> {
         let mut parser = OptionParser::new();
@@ -1776,6 +1779,7 @@ impl DiskConfig {
             .add("image_type")
             .add("lock_granularity")
             .add("guest_block_size")
+            .add("poll_us")
             .add_all(PciDeviceCommonConfig::OPTIONS_IOMMU);
 
         parser.parse(disk).map_err(Error::ParseDisk)?;
@@ -1855,6 +1859,10 @@ impl DiskConfig {
             .convert::<u32>("guest_block_size")
             .map_err(Error::ParseDisk)?;
 
+        let poll_us = parser
+            .convert::<NonZeroU32>("poll_us")
+            .map_err(Error::ParseDisk)?;
+
         let rate_limiter_config = (rate_limiter_config.bandwidth.is_some()
             || rate_limiter_config.ops.is_some())
         .then_some(rate_limiter_config);
@@ -1886,6 +1894,7 @@ impl DiskConfig {
             image_type,
             lock_granularity,
             guest_block_size,
+            poll_us,
         })
     }
 
@@ -1934,6 +1943,10 @@ impl DiskConfig {
 
         if self.vhost_user && self.guest_block_size.is_some() {
             return Err(ValidationError::VhostUserGuestBlockSizeNotSupported);
+        }
+
+        if self.vhost_user && self.poll_us.is_some() {
+            return Err(ValidationError::VhostUserPollNotSupported);
         }
 
         if self.rate_limiter_config.is_some()
@@ -5912,6 +5925,7 @@ pub(crate) mod tests {
             image_type: ImageType::Unknown,
             lock_granularity: LockGranularityChoice::default(),
             guest_block_size: None,
+            poll_us: None,
         }
     }
 
@@ -6048,6 +6062,15 @@ pub(crate) mod tests {
             }
         );
         DiskConfig::parse("path=/path/to_file,guest_block_size=abc").unwrap_err();
+        assert_eq!(
+            DiskConfig::parse("path=/path/to_file,poll_us=50")?,
+            DiskConfig {
+                poll_us: NonZeroU32::new(50),
+                ..disk_fixture()
+            }
+        );
+        DiskConfig::parse("path=/path/to_file,poll_us=0").unwrap_err();
+        DiskConfig::parse("path=/path/to_file,poll_us=abc").unwrap_err();
         Ok(())
     }
 
@@ -8756,6 +8779,22 @@ id=\"{id}\",pci_segment={pci_segment},queue_sizes={queue_sizes}"
         assert_eq!(
             invalid_config.validate(),
             Err(ValidationError::VhostUserGuestBlockSizeNotSupported)
+        );
+
+        // The vhost-user backend runs the queues, so it cannot be asked to
+        // poll them from here.
+        let mut invalid_config = valid_config.clone();
+        invalid_config.memory.shared = true;
+        invalid_config.disks = vec![DiskConfig {
+            path: None,
+            vhost_user: true,
+            vhost_socket: Some("/path/to/sock".to_owned()),
+            poll_us: NonZeroU32::new(50),
+            ..disk_fixture()
+        }];
+        assert_eq!(
+            invalid_config.validate(),
+            Err(ValidationError::VhostUserPollNotSupported)
         );
 
         // A queue affinity for a queue the disk does not have is rejected.

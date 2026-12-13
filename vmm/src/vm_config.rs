@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 use std::net::{IpAddr, SocketAddr};
+use std::num::NonZeroU32;
 use std::ops::{Deref, DerefMut};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
@@ -537,6 +538,8 @@ pub struct DiskConfig {
     pub lock_granularity: LockGranularityChoice,
     #[serde(default)]
     pub guest_block_size: Option<u32>,
+    #[serde(default)]
+    pub poll_us: Option<NonZeroU32>,
 }
 
 impl ApplyLandlock for DiskConfig {

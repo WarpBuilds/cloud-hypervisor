@@ -12,14 +12,14 @@
 
 use std::cmp::max;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::num::Wrapping;
+use std::num::{NonZeroU32, Wrapping};
 use std::ops::Deref;
 use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-use std::{io, mem, result, thread};
+use std::{hint, io, mem, result, thread};
 
 use anyhow::{Context, anyhow};
 use block::async_io::AsyncIo;
@@ -74,6 +74,10 @@ const RATE_LIMITER_EVENT: u16 = EPOLL_HELPER_EVENT_LAST + 3;
 const LATENCY_SCALE: u64 = 10000;
 
 pub const MINIMUM_BLOCK_QUEUE_SIZE: u16 = 2;
+
+// Longest time a queue thread watches the ring before it serves its other
+// events again.
+const POLL_MAX_STAY: Duration = Duration::from_millis(1);
 
 #[derive(Error, Debug)]
 pub enum Error {
@@ -202,6 +206,10 @@ struct BlockEpollHandler {
     host_cpus: Option<Box<[usize]>>,
     acked_features: u64,
     write_zeroes_may_unmap: bool,
+    // How long to keep watching the ring after back to back requests.
+    poll_window: Option<Duration>,
+    // When this thread last looked at the ring for a watch, or did work in one.
+    last_poll: Option<Instant>,
 }
 
 fn has_feature(features: u64, feature_flag: u64) -> bool {
@@ -690,6 +698,89 @@ impl BlockEpollHandler {
         Ok(())
     }
 
+    // Keeps the driver from notifying this thread while it watches the ring.
+    fn suppress_avail_notification(&mut self) {
+        let mem = self.mem.memory();
+        if !self.queue.event_idx_enabled() {
+            let _ = self.queue.disable_notification(mem.deref());
+            return;
+        }
+        // With VIRTIO_RING_F_EVENT_IDX the driver notifies when it adds the
+        // request whose index is `avail_event`, the field that follows the
+        // entries of the used ring. The index before `next_avail` is the
+        // last one the driver gets to.
+        let avail_event = self.queue.used_ring() + 4 + 8 * u64::from(self.queue.size());
+        let index = self.queue.next_avail().wrapping_sub(1);
+        let _ = mem.write_obj(u16::to_le(index), vm_memory::GuestAddress(avail_event));
+    }
+
+    // When events arrive back to back, keeps watching the avail ring and the
+    // completions for `poll_window` instead of going back to sleep, so the
+    // guest neither notifies nor waits for this thread to wake up.
+    fn poll_ring(&mut self) -> result::Result<(), EpollHelperError> {
+        let Some(window) = self.poll_window else {
+            return Ok(());
+        };
+        let start = Instant::now();
+        let back_to_back = self
+            .last_poll
+            .is_some_and(|t| start.duration_since(t) <= window * 4);
+        self.last_poll = Some(start);
+        if !back_to_back {
+            return Ok(());
+        }
+        let mut deadline = start + window;
+        loop {
+            let now = Instant::now();
+            // Leave when the rate limiter blocks, and at least once per
+            // `POLL_MAX_STAY`, so the other events of this thread (pause,
+            // kill, rate limiter) are never starved by back to back requests.
+            if now >= deadline
+                || now.duration_since(start) >= POLL_MAX_STAY
+                || self.rate_limiter.as_ref().is_some_and(|r| r.is_blocked())
+            {
+                break;
+            }
+            self.suppress_avail_notification();
+            let has_new = {
+                let mem = self.mem.memory();
+                self.queue
+                    .avail_idx(mem.deref(), Ordering::Acquire)
+                    .is_ok_and(|i| i.0 != self.queue.next_avail())
+            };
+            let mut busy = false;
+            if has_new {
+                let next_avail = self.queue.next_avail();
+                self.process_queue_submit_and_signal()?;
+                busy = self.queue.next_avail() != next_avail;
+            }
+            if !self.inflight_requests.is_empty() {
+                let before = self.inflight_requests.len();
+                if let Err(e) = self.process_queue_complete() {
+                    warn!("Failed to process queue (complete): {e:?}");
+                }
+                if self.inflight_requests.len() < before {
+                    self.try_signal_used_queue()?;
+                    busy = true;
+                }
+            }
+            if busy {
+                let now = Instant::now();
+                deadline = now + window;
+                self.last_poll = Some(now);
+            }
+            hint::spin_loop();
+        }
+        let more = {
+            let mem = self.mem.memory();
+            self.queue.enable_notification(mem.deref()).unwrap_or(true)
+        };
+        if more {
+            self.process_queue_submit_and_signal()?;
+        }
+        Ok(())
+    }
+
     fn signal_used_queue(&self) -> result::Result<(), DeviceError> {
         self.interrupt_cb
             .trigger(VirtioInterruptType::Queue(self.queue_index))
@@ -762,6 +853,7 @@ impl EpollHelperHandler for BlockEpollHandler {
                 // Process the queue only when the rate limit is not reached
                 if !rate_limit_reached {
                     self.process_queue_submit_and_signal()?;
+                    self.poll_ring()?;
                 }
             }
             COMPLETION_EVENT => {
@@ -785,6 +877,7 @@ impl EpollHelperHandler for BlockEpollHandler {
                 // Process the queue only when the rate limit is not reached
                 if !rate_limit_reached {
                     self.process_queue_submit_and_signal()?;
+                    self.poll_ring()?;
                 }
             }
             RATE_LIMITER_EVENT => {
@@ -828,6 +921,7 @@ pub struct Block {
     exit_evt: EventFd,
     serial: Box<[u8]>,
     queue_affinity: BTreeMap<u16, Box<[usize]>>,
+    poll_window: Option<Duration>,
     lock_granularity_choice: LockGranularityChoice,
     device_status: Arc<AtomicU8>,
     active_request_count: Arc<AtomicUsize>,
@@ -863,6 +957,7 @@ impl Block {
         sparse: bool,
         lock_granularity: LockGranularityChoice,
         guest_block_size: Option<u32>,
+        poll_us: Option<NonZeroU32>,
     ) -> io::Result<Self> {
         let (disk_nsectors, avail_features, acked_features, config, paused) =
             if let Some(state) = state {
@@ -993,6 +1088,7 @@ impl Block {
             exit_evt,
             serial,
             queue_affinity,
+            poll_window: poll_us.map(|us| Duration::from_micros(us.get().into())),
             lock_granularity_choice: lock_granularity,
             device_status: Arc::new(AtomicU8::new(0)),
             active_request_count: Arc::new(AtomicUsize::new(0)),
@@ -1292,6 +1388,8 @@ impl VirtioDevice for Block {
                 write_zeroes_may_unmap: self.config.write_zeroes_may_unmap != 0,
                 active_request_count: Arc::clone(&self.active_request_count),
                 draining_active_requests: Arc::clone(&self.draining_active_requests),
+                poll_window: self.poll_window,
+                last_poll: None,
             };
 
             self.common.spawn_worker(
@@ -1518,6 +1616,7 @@ mod tests {
             true,
             LockGranularityChoice::default(),
             None,
+            None,
         )
         .unwrap()
     }
@@ -1576,6 +1675,8 @@ mod tests {
             host_cpus: None,
             acked_features,
             write_zeroes_may_unmap: false,
+            poll_window: None,
+            last_poll: None,
         }
     }
 
@@ -2031,5 +2132,92 @@ mod tests {
             let status = process_one_request(req_type, features);
             assert_eq!(status[0], expected as u8);
         }
+    }
+
+    /// A handler with one GET_ID request waiting in the avail ring that no
+    /// notification announced.
+    fn handler_with_waiting_request<M: GuestMemoryBackend>(
+        guest_memory: &GuestMemory,
+        mem: &M,
+        vq: &GuestQ<'_, M>,
+    ) -> BlockEpollHandler {
+        mem.write_slice(VIRTIO_BLK_T_GET_ID.as_bytes(), GuestAddress(REQ_HDR_ADDR))
+            .unwrap();
+        let next = VRING_DESC_F_NEXT as u16;
+        let write = VRING_DESC_F_WRITE as u16;
+        vq.dtable[0].set(REQ_HDR_ADDR, 16, next, 1);
+        vq.dtable[1].set(REQ_DATA_ADDR, VIRTIO_BLK_ID_BYTES, next | write, 2);
+        vq.dtable[2].set(REQ_STATUS_ADDR, 1, write, 0);
+        vq.avail.ring[0].set(0);
+        vq.avail.idx.set(1);
+        let mut handler = make_handler(vq.create_queue(), guest_memory, 0);
+        handler.poll_window = Some(Duration::from_millis(100));
+        handler
+    }
+
+    #[test]
+    fn poll_ring_takes_a_request_without_notification() {
+        let guest_memory = GuestMemory::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let mem = guest_memory.memory();
+        let vq = GuestQ::new(GuestAddress(0x1000), &*mem, 4);
+        let mut handler = handler_with_waiting_request(&guest_memory, &*mem, &vq);
+        handler.last_poll = Some(Instant::now());
+
+        handler.poll_ring().unwrap();
+
+        assert_eq!(vq.used.idx.get(), 1);
+        // The driver is asked to notify again once the watch is over.
+        assert_eq!(vq.used.flags.get(), 0);
+    }
+
+    #[test]
+    fn poll_ring_waits_for_back_to_back_events() {
+        let guest_memory = GuestMemory::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let mem = guest_memory.memory();
+        let vq = GuestQ::new(GuestAddress(0x1000), &*mem, 4);
+        let mut handler = handler_with_waiting_request(&guest_memory, &*mem, &vq);
+
+        // First event after an idle time: remembered, but no watch yet.
+        handler.poll_ring().unwrap();
+        assert_eq!(vq.used.idx.get(), 0);
+        assert!(handler.last_poll.is_some());
+
+        // An event that follows closely starts the watch.
+        handler.poll_ring().unwrap();
+        assert_eq!(vq.used.idx.get(), 1);
+    }
+
+    #[test]
+    fn poll_ring_holds_back_notifications_with_event_idx() {
+        let guest_memory = GuestMemory::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let mem = guest_memory.memory();
+        let vq = GuestQ::new(GuestAddress(0x1000), &*mem, 4);
+        let mut handler = handler_with_waiting_request(&guest_memory, &*mem, &vq);
+        handler.queue.set_event_idx(true);
+        handler.last_poll = Some(Instant::now());
+
+        // The driver does not get to the index before the next request.
+        handler.suppress_avail_notification();
+        assert_eq!(vq.used.event.get(), u16::MAX);
+
+        handler.poll_ring().unwrap();
+
+        assert_eq!(vq.used.idx.get(), 1);
+        // The driver notifies again for the request after the one taken.
+        assert_eq!(vq.used.event.get(), 1);
+    }
+
+    #[test]
+    fn poll_ring_is_off_without_a_window() {
+        let guest_memory = GuestMemory::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let mem = guest_memory.memory();
+        let vq = GuestQ::new(GuestAddress(0x1000), &*mem, 4);
+        let mut handler = handler_with_waiting_request(&guest_memory, &*mem, &vq);
+        handler.poll_window = None;
+        handler.last_poll = Some(Instant::now());
+
+        handler.poll_ring().unwrap();
+
+        assert_eq!(vq.used.idx.get(), 0);
     }
 }
