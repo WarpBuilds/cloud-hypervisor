@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-use std::{io, mem, result, thread};
+use std::{hint, io, mem, result, thread};
 
 use anyhow::{Context, anyhow};
 use block::async_io::AsyncIo;
@@ -74,6 +74,13 @@ const RATE_LIMITER_EVENT: u16 = EPOLL_HELPER_EVENT_LAST + 3;
 const LATENCY_SCALE: u64 = 10000;
 
 pub const MINIMUM_BLOCK_QUEUE_SIZE: u16 = 2;
+
+// How long a queue thread keeps polling its queue after the last request or
+// completion it has seen, before it goes back to sleep.
+const POLL_WINDOW: Duration = Duration::from_micros(50);
+
+// Longest time a queue thread polls before it serves its other events again.
+const POLL_MAX_STAY: Duration = Duration::from_millis(1);
 
 #[derive(Error, Debug)]
 pub enum Error {
@@ -202,6 +209,9 @@ struct BlockEpollHandler {
     host_cpus: Option<Box<[usize]>>,
     acked_features: u64,
     write_zeroes_may_unmap: bool,
+    // True while the thread polls the queue. The driver is not asked to
+    // notify again until the thread is about to sleep.
+    polling: bool,
 }
 
 fn has_feature(features: u64, feature_flag: u64) -> bool {
@@ -262,6 +272,7 @@ impl BlockEpollHandler {
 
         let queue = &mut self.queue;
         let queue_size = queue.size();
+        let polling = self.polling;
         let mut batch_requests = Vec::new();
         let mut batch_inflight_requests = Vec::new();
         let mut processed = 0;
@@ -309,9 +320,11 @@ impl BlockEpollHandler {
                     queue
                         .add_used(desc_chain.memory(), head, 0)
                         .map_err(Error::QueueAddUsed)?;
-                    queue
-                        .enable_notification(desc_chain.memory())
-                        .map_err(Error::QueueEnableNotification)?;
+                    if !polling {
+                        queue
+                            .enable_notification(desc_chain.memory())
+                            .map_err(Error::QueueEnableNotification)?;
+                    }
                     continue;
                 }
             };
@@ -331,9 +344,11 @@ impl BlockEpollHandler {
                 queue
                     .add_used(desc_chain.memory(), desc_chain.head_index(), 1)
                     .map_err(Error::QueueAddUsed)?;
-                queue
-                    .enable_notification(desc_chain.memory())
-                    .map_err(Error::QueueEnableNotification)?;
+                if !polling {
+                    queue
+                        .enable_notification(desc_chain.memory())
+                        .map_err(Error::QueueEnableNotification)?;
+                }
                 continue;
             }
 
@@ -424,9 +439,11 @@ impl BlockEpollHandler {
                 queue
                     .add_used(desc_chain.memory(), desc_chain.head_index(), len)
                     .map_err(Error::QueueAddUsed)?;
-                queue
-                    .enable_notification(desc_chain.memory())
-                    .map_err(Error::QueueEnableNotification)?;
+                if !polling {
+                    queue
+                        .enable_notification(desc_chain.memory())
+                        .map_err(Error::QueueEnableNotification)?;
+                }
             }
         }
 
@@ -452,9 +469,11 @@ impl BlockEpollHandler {
                         queue
                             .add_used(mem.deref(), desc_index, 1)
                             .map_err(Error::QueueAddUsed)?;
-                        queue
-                            .enable_notification(mem.deref())
-                            .map_err(Error::QueueEnableNotification)?;
+                        if !polling {
+                            queue
+                                .enable_notification(mem.deref())
+                                .map_err(Error::QueueEnableNotification)?;
+                        }
                     }
                 }
             }
@@ -668,9 +687,11 @@ impl BlockEpollHandler {
             queue
                 .add_used(mem.deref(), desc_index, len)
                 .map_err(Error::QueueAddUsed)?;
-            queue
-                .enable_notification(mem.deref())
-                .map_err(Error::QueueEnableNotification)?;
+            if !self.polling {
+                queue
+                    .enable_notification(mem.deref())
+                    .map_err(Error::QueueEnableNotification)?;
+            }
         }
 
         self.counters
@@ -686,6 +707,84 @@ impl BlockEpollHandler {
         self.counters
             .read_ops
             .fetch_add(read_ops.0, Ordering::AcqRel);
+
+        Ok(())
+    }
+
+    // While requests are in flight, keeps looking for completions and for new
+    // requests for a short while instead of going back to sleep. Requests that
+    // follow each other closely then cost neither a notification from the
+    // driver nor a wake-up of this thread.
+    fn poll_queue(&mut self) -> result::Result<(), EpollHelperError> {
+        if self.inflight_requests.is_empty() {
+            return Ok(());
+        }
+
+        let start = Instant::now();
+        let mut deadline = start + POLL_WINDOW;
+        // The driver is told not to notify. With VIRTIO_RING_F_EVENT_IDX it
+        // already stays quiet until notifications are enabled again.
+        self.queue
+            .disable_notification(self.mem.memory().deref())
+            .context("Failed to disable notification")
+            .map_err(EpollHelperError::HandleEvent)?;
+        self.polling = true;
+
+        loop {
+            let now = Instant::now();
+            // Leave when the rate limiter blocks and at least once per
+            // `POLL_MAX_STAY`, so that a busy queue does not starve the other
+            // events of this thread.
+            if now >= deadline
+                || now.duration_since(start) >= POLL_MAX_STAY
+                || self.rate_limiter.as_ref().is_some_and(|r| r.is_blocked())
+            {
+                break;
+            }
+
+            let mut progress = false;
+
+            let inflight = self.inflight_requests.len();
+            if inflight > 0 {
+                if let Err(e) = self.process_queue_complete() {
+                    warn!(
+                        "Failed to process queue (complete): {}",
+                        flatten_error_chain_to_string(&e)
+                    );
+                }
+                if self.inflight_requests.len() != inflight {
+                    self.try_signal_used_queue()?;
+                    progress = true;
+                }
+            }
+
+            let next_avail = self.queue.next_avail();
+            let has_new = self
+                .queue
+                .avail_idx(self.mem.memory().deref(), Ordering::Acquire)
+                .is_ok_and(|idx| idx.0 != next_avail);
+            if has_new {
+                self.process_queue_submit_and_signal()?;
+                progress |= self.queue.next_avail() != next_avail;
+            }
+
+            if progress {
+                deadline = Instant::now() + POLL_WINDOW;
+            } else {
+                hint::spin_loop();
+            }
+        }
+
+        self.polling = false;
+        // Ask the driver to notify again and take what it added meanwhile.
+        let more = self
+            .queue
+            .enable_notification(self.mem.memory().deref())
+            .context("Failed to enable notification")
+            .map_err(EpollHelperError::HandleEvent)?;
+        if more {
+            self.process_queue_submit_and_signal()?;
+        }
 
         Ok(())
     }
@@ -762,6 +861,7 @@ impl EpollHelperHandler for BlockEpollHandler {
                 // Process the queue only when the rate limit is not reached
                 if !rate_limit_reached {
                     self.process_queue_submit_and_signal()?;
+                    self.poll_queue()?;
                 }
             }
             COMPLETION_EVENT => {
@@ -785,6 +885,7 @@ impl EpollHelperHandler for BlockEpollHandler {
                 // Process the queue only when the rate limit is not reached
                 if !rate_limit_reached {
                     self.process_queue_submit_and_signal()?;
+                    self.poll_queue()?;
                 }
             }
             RATE_LIMITER_EVENT => {
@@ -1296,6 +1397,7 @@ impl VirtioDevice for Block {
                 write_zeroes_may_unmap: self.config.write_zeroes_may_unmap != 0,
                 active_request_count: Arc::clone(&self.active_request_count),
                 draining_active_requests: Arc::clone(&self.draining_active_requests),
+                polling: false,
             };
 
             self.common.spawn_worker(
@@ -1580,6 +1682,7 @@ mod tests {
             host_cpus: None,
             acked_features,
             write_zeroes_may_unmap: false,
+            polling: false,
         }
     }
 
@@ -2035,5 +2138,100 @@ mod tests {
             let status = process_one_request(req_type, features);
             assert_eq!(status[0], expected as u8);
         }
+    }
+
+    /// A handler with one read in flight, whose completion is ready.
+    fn handler_with_read_in_flight<M: GuestMemoryBackend>(
+        guest_memory: &GuestMemory,
+        vq: &GuestQ<'_, M>,
+        event_idx: bool,
+    ) -> BlockEpollHandler {
+        let next = VRING_DESC_F_NEXT as u16;
+        let write = VRING_DESC_F_WRITE as u16;
+        // The zeroed header is a read of sector 0.
+        vq.dtable[0].set(REQ_HDR_ADDR, 16, next, 1);
+        vq.dtable[1].set(REQ_DATA_ADDR, 512, next | write, 2);
+        vq.dtable[2].set(REQ_STATUS_ADDR, 1, write, 0);
+        vq.avail.ring[0].set(0);
+        vq.avail.idx.set(1);
+
+        let mut handler = make_handler_with_io(
+            vq.create_queue(),
+            guest_memory,
+            0,
+            Box::new(OneShotAsyncIo::new(512)),
+        );
+        handler.queue.set_event_idx(event_idx);
+        handler.disk_nsectors.store(8, Ordering::SeqCst);
+        handler.process_queue_submit().unwrap();
+        assert_eq!(handler.inflight_requests.len(), 1);
+        handler
+    }
+
+    /// Adds a GET_ID request to the avail ring without notifying the device.
+    fn add_get_id_request<M: GuestMemoryBackend>(mem: &M, vq: &GuestQ<'_, M>) {
+        let next = VRING_DESC_F_NEXT as u16;
+        let write = VRING_DESC_F_WRITE as u16;
+        let header = REQ_HDR_ADDR + 0x100;
+        mem.write_slice(VIRTIO_BLK_T_GET_ID.as_bytes(), GuestAddress(header))
+            .unwrap();
+        vq.dtable[3].set(header, 16, next, 4);
+        vq.dtable[4].set(REQ_DATA_ADDR + 0x400, VIRTIO_BLK_ID_BYTES, next | write, 5);
+        vq.dtable[5].set(REQ_STATUS_ADDR + 0x100, 1, write, 0);
+        let idx = vq.avail.idx.get();
+        vq.avail.ring[idx as usize].set(3);
+        vq.avail.idx.set(idx + 1);
+    }
+
+    #[test]
+    fn poll_takes_completions_and_requests_without_notification() {
+        for event_idx in [false, true] {
+            let guest_memory = GuestMemory::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+            let mem = guest_memory.memory();
+            let vq = GuestQ::new(GuestAddress(0x1000), &*mem, 8);
+            let mut handler = handler_with_read_in_flight(&guest_memory, &vq, event_idx);
+            add_get_id_request(&*mem, &vq);
+
+            handler.poll_queue().unwrap();
+
+            assert!(handler.inflight_requests.is_empty());
+            assert_eq!(vq.used.idx.get(), 2);
+            // The driver is asked to notify again once polling is over.
+            if event_idx {
+                assert_eq!(vq.used.event.get(), 2);
+            } else {
+                assert_eq!(vq.used.flags.get(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn polling_holds_back_notifications() {
+        let guest_memory = GuestMemory::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let mem = guest_memory.memory();
+        let vq = GuestQ::new(GuestAddress(0x1000), &*mem, 8);
+        let mut handler = handler_with_read_in_flight(&guest_memory, &vq, true);
+        handler.polling = true;
+
+        handler.process_queue_complete().unwrap();
+        add_get_id_request(&*mem, &vq);
+        handler.process_queue_submit().unwrap();
+
+        assert_eq!(vq.used.idx.get(), 2);
+        // Neither used entry asked the driver to notify for the next request.
+        assert_eq!(vq.used.event.get(), 0);
+    }
+
+    #[test]
+    fn poll_needs_a_request_in_flight() {
+        let guest_memory = GuestMemory::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let mem = guest_memory.memory();
+        let vq = GuestQ::new(GuestAddress(0x1000), &*mem, 8);
+        let mut handler = make_handler(vq.create_queue(), &guest_memory, 0);
+        add_get_id_request(&*mem, &vq);
+
+        handler.poll_queue().unwrap();
+
+        assert_eq!(vq.used.idx.get(), 0);
     }
 }
